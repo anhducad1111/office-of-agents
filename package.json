@@ -1,0 +1,59 @@
+{
+  "name": "office-of-agents",
+  "author": "Duke Nguyen <duc.nguyen@onethesis.com>",
+  "license": "MIT",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local-first 3D architectural command studio for orchestrating Claude Code, Codex, and Antigravity/Gemini agents in real time.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anhducad1111/office-of-agents.git"
+  },
+  "type": "module",
+  "bin": {
+    "office-of-agents": "./dist-server/server/index.js"
+  },
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run dev:server\" \"npm run dev:client\"",
+    "dev:server": "tsx watch server/index.ts",
+    "dev:bridge": "tsx server/index.ts --bridge",
+    "dev:client": "vite",
+    "build": "npm run build:client && npm run build:server",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start": "node dist-server/server/index.js",
+    "bridge": "node dist-server/server/index.js --bridge",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test": "node --test server/__tests__/*.test.mjs",
+    "tauri": "tauri",
+    "dev:tauri": "tauri dev",
+    "build:tauri": "tauri build"
+  },
+  "dependencies": {
+    "@react-three/drei": "^9.117.3",
+    "@react-three/fiber": "^8.17.10",
+    "@tauri-apps/api": "^2.13.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.1",
+    "lucide-react": "^0.460.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.169.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/cors": "^2.8.5",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.169.0",
+    "@types/ws": "^8.5.13",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vite": "^6.0.1"
+  }
+}

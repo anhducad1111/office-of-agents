@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+src-tauri/target/
+src-tauri/gen/
+
+# Runtime state & meeting notes
+data/
+
+# Tooling & OS files
+.env
+.env.*
+.DS_Store
+*.log
