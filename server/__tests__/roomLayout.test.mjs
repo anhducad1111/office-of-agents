@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BASE_FLOOR_BOUNDS,
   computeAgentPlacements,
+  resetSeatMemory,
 } from '../../dist-server/shared/roomLayoutMath.js';
 
 function makeAgent(overrides) {
@@ -31,6 +32,7 @@ function makeAgent(overrides) {
 }
 
 test('computeAgentPlacements places 25 active tiered agents without 10-desk truncation or collisions', () => {
+  resetSeatMemory();
   const agents = [];
 
   // 2 Tier-1 Pinned Seniors
@@ -102,4 +104,35 @@ test('computeAgentPlacements places 25 active tiered agents without 10-desk trun
     out.floorBounds.maxZ > BASE_FLOOR_BOUNDS.maxZ,
     `Expected floorBounds.maxZ (${out.floorBounds.maxZ}) > BASE_FLOOR_BOUNDS.maxZ (${BASE_FLOOR_BOUNDS.maxZ})`
   );
+});
+
+test('computeAgentPlacements keeps existing agent seats sticky when agents enter or leave', () => {
+  resetSeatMemory();
+  const m1 = makeAgent({ id: 'mid-1', provider: 'claude', startedAt: '2026-12-09T01:00:00.000Z', hierarchy: { tier: 2, nestingDepth: 0, resumable: true, resumeKind: 'managed-turn' } });
+  const m2 = makeAgent({ id: 'mid-2', provider: 'claude', startedAt: '2026-12-09T02:00:00.000Z', hierarchy: { tier: 2, nestingDepth: 0, resumable: true, resumeKind: 'managed-turn' } });
+  const j1 = makeAgent({ id: 'jr-1', provider: 'gemini', isSubagent: true, parentAgentId: 'mid-1', startedAt: '2026-12-09T01:00:00.000Z', hierarchy: { tier: 3, parentAgentId: 'mid-1', nestingDepth: 1, resumable: false, resumeKind: 'none' } });
+  const j2 = makeAgent({ id: 'jr-2', provider: 'gemini', isSubagent: true, parentAgentId: 'mid-2', startedAt: '2026-12-09T02:00:00.000Z', hierarchy: { tier: 3, parentAgentId: 'mid-2', nestingDepth: 1, resumable: false, resumeKind: 'none' } });
+  const r1 = makeAgent({ id: 'rest-1', zone: 'rest', status: 'idle', startedAt: '2026-12-09T01:00:00.000Z' });
+  const r2 = makeAgent({ id: 'rest-2', zone: 'rest', status: 'idle', startedAt: '2026-12-09T02:00:00.000Z' });
+
+  const initial = computeAgentPlacements([m1, m2, j1, j2, r1, r2]);
+  const posOf = (res, id) => {
+    const p = res.placements.find((x) => x.agent.id === id);
+    assert.ok(p, `Missing placement for ${id}`);
+    return `${p.targetPosition.x},${p.targetPosition.z}`;
+  };
+
+  const m2Pos = posOf(initial, 'mid-2');
+  const j2Pos = posOf(initial, 'jr-2');
+  const r2Pos = posOf(initial, 'rest-2');
+
+  // Remove m1, j1, r1 and add brand-new agents with EARLIER timestamps
+  const mNew = makeAgent({ id: 'mid-0', provider: 'claude', startedAt: '2026-12-09T00:01:00.000Z', hierarchy: { tier: 2, nestingDepth: 0, resumable: true, resumeKind: 'managed-turn' } });
+  const jNew = makeAgent({ id: 'jr-0', provider: 'gemini', isSubagent: true, parentAgentId: 'mid-0', startedAt: '2026-12-09T00:01:00.000Z', hierarchy: { tier: 3, parentAgentId: 'mid-0', nestingDepth: 1, resumable: false, resumeKind: 'none' } });
+  const rNew = makeAgent({ id: 'rest-0', zone: 'rest', status: 'idle', startedAt: '2026-12-09T00:01:00.000Z' });
+
+  const updated = computeAgentPlacements([mNew, m2, jNew, j2, rNew, r2]);
+  assert.equal(posOf(updated, 'mid-2'), m2Pos, 'Middle agent mid-2 must not move when mid-1 leaves / mid-0 arrives');
+  assert.equal(posOf(updated, 'jr-2'), j2Pos, 'Junior agent jr-2 must not move when jr-1 leaves / jr-0 arrives');
+  assert.equal(posOf(updated, 'rest-2'), r2Pos, 'Resting agent rest-2 must not move when rest-1 leaves / rest-0 arrives');
 });

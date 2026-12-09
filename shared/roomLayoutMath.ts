@@ -236,6 +236,74 @@ function stableSortAgents(a: AgentSession, b: AgentSession): number {
   return a.id.localeCompare(b.id);
 }
 
+interface StickySeatMemory {
+  middle: Map<string, number>;
+  junior: Map<string, number>;
+  rest: Map<string, number>;
+  attention: Map<string, number>;
+  meeting: Map<string, number>;
+}
+
+const defaultSeatMemory: StickySeatMemory = {
+  middle: new Map(),
+  junior: new Map(),
+  rest: new Map(),
+  attention: new Map(),
+  meeting: new Map(),
+};
+
+export function resetSeatMemory(): void {
+  defaultSeatMemory.middle.clear();
+  defaultSeatMemory.junior.clear();
+  defaultSeatMemory.rest.clear();
+  defaultSeatMemory.attention.clear();
+  defaultSeatMemory.meeting.clear();
+}
+
+function assignStickySlots<T extends { id: string }>(
+  items: T[],
+  memory: Map<string, number>,
+  pickPreferredFree?: (item: T, used: Set<number>) => number
+): Array<{ item: T; slotIndex: number }> {
+  const used = new Set<number>();
+  const assigned = new Map<string, number>();
+
+  // Pass 1: Preserve existing seat assignments so agents never shuffle when others enter/leave
+  for (const item of items) {
+    const prev = memory.get(item.id);
+    if (prev !== undefined && prev >= 0 && !used.has(prev)) {
+      used.add(prev);
+      assigned.set(item.id, prev);
+    }
+  }
+
+  // Pass 2: Assign newly arrived agents to the first free (or preferred free) seat
+  for (const item of items) {
+    if (assigned.has(item.id)) continue;
+    let chosen = pickPreferredFree ? pickPreferredFree(item, used) : -1;
+    if (chosen < 0 || used.has(chosen)) {
+      chosen = 0;
+      while (used.has(chosen)) chosen++;
+    }
+    used.add(chosen);
+    assigned.set(item.id, chosen);
+    memory.set(item.id, chosen);
+  }
+
+  // Bound memory size to avoid unbounded growth over long sessions
+  if (memory.size > 512) {
+    const activeIds = new Set(items.map((i) => i.id));
+    for (const key of memory.keys()) {
+      if (!activeIds.has(key)) {
+        memory.delete(key);
+        if (memory.size <= 256) break;
+      }
+    }
+  }
+
+  return items.map((item) => ({ item, slotIndex: assigned.get(item.id)! }));
+}
+
 export function computeAgentPlacements(agents: AgentSession[]): {
   desks: DeskSlot[];
   pinnedSeniorDesks: DeskSlot[];
@@ -284,10 +352,9 @@ export function computeAgentPlacements(agents: AgentSession[]): {
     }
   }
 
-  // 2. Tier 2 Middle Workfloor (pre-spawn 8 studio desks in 2x2 islands + dynamic South extension if > 8)
+  // 2. Tier 2 Middle Workfloor (12 pre-spawned studio desks in 2x6 grid + sticky seat retention)
   const desks: DeskSlot[] = [];
   const middleSlotCount = MIDDLE_WORKFLOOR_SLOTS.length;
-  const usedMiddleIdx = new Set<number>();
 
   for (let i = 0; i < middleSlotCount; i++) {
     const pos = MIDDLE_WORKFLOOR_SLOTS[i];
@@ -302,32 +369,32 @@ export function computeAgentPlacements(agents: AgentSession[]): {
     });
   }
 
-  middleAgents.forEach((agent, idx) => {
-    let slot: DeskSlot | undefined;
-    if (idx < MIDDLE_WORKFLOOR_SLOTS.length) {
-      // Prefer squad-matching lane if available
+  const middleAssignments = assignStickySlots(
+    middleAgents,
+    defaultSeatMemory.middle,
+    (agent, used) => {
+      // Prefer a free squad-matching lane within the 12 base desks
       const preferredIdx = MIDDLE_WORKFLOOR_SLOTS.findIndex(
         (s, sIdx) =>
-          !usedMiddleIdx.has(sIdx) &&
+          !used.has(sIdx) &&
           ((agent.provider === 'claude' && s.squadHint === 'claude') ||
             (agent.provider === 'gemini' && s.squadHint === 'gemini'))
       );
-      const chosenIdx =
-        preferredIdx >= 0
-          ? preferredIdx
-          : MIDDLE_WORKFLOOR_SLOTS.findIndex((_, sIdx) => !usedMiddleIdx.has(sIdx));
-      if (chosenIdx >= 0) {
-        usedMiddleIdx.add(chosenIdx);
-        slot = desks[chosenIdx];
-        if (slot) {
-          slot.provider = agent.provider;
-          slot.squadColor = agent.squadColor;
-        }
-      }
+      if (preferredIdx >= 0) return preferredIdx;
+      return MIDDLE_WORKFLOOR_SLOTS.findIndex((_, sIdx) => !used.has(sIdx));
     }
+  );
 
-    if (!slot) {
-      const overflowIdx = idx - MIDDLE_WORKFLOOR_SLOTS.length;
+  let maxMiddleOverflowIdx = -1;
+  for (const { item: agent, slotIndex } of middleAssignments) {
+    let slot: DeskSlot;
+    if (slotIndex < MIDDLE_WORKFLOOR_SLOTS.length) {
+      slot = desks[slotIndex];
+      slot.provider = agent.provider;
+      slot.squadColor = agent.squadColor;
+    } else {
+      const overflowIdx = slotIndex - MIDDLE_WORKFLOOR_SLOTS.length;
+      maxMiddleOverflowIdx = Math.max(maxMiddleOverflowIdx, overflowIdx);
       const col = overflowIdx % 4;
       const row = Math.floor(overflowIdx / 4);
       const x = -8.6 + col * 3.4;
@@ -338,7 +405,7 @@ export function computeAgentPlacements(agents: AgentSession[]): {
         position: { x, y: 0, z },
         rotationY: 0,
         seatPosition: { x, y: 0, z: z + 1.05 },
-        decorIndex: idx,
+        decorIndex: slotIndex,
         variant: 'standard',
         squadColor: agent.squadColor,
       };
@@ -351,9 +418,9 @@ export function computeAgentPlacements(agents: AgentSession[]): {
       targetPosition: slot.seatPosition,
       targetRotationY: Math.PI,
     });
-  });
+  }
 
-  // 3. Tier 3 Junior Subagent Pods (grouped by parentId, Southward expansion if > 10)
+  // 3. Tier 3 Junior Subagent Pods (3x8 pre-spawned grid + sticky seat retention)
   const groupedJuniors = [...juniorAgents].sort((a, b) => {
     const pa = a.parentAgentId || a.hierarchy?.parentAgentId || '';
     const pb = b.parentAgentId || b.hierarchy?.parentAgentId || '';
@@ -361,7 +428,8 @@ export function computeAgentPlacements(agents: AgentSession[]): {
     return stableSortAgents(a, b);
   });
 
-  const middleOverflowRows = Math.max(0, Math.ceil((middleAgents.length - MIDDLE_WORKFLOOR_SLOTS.length) / 4));
+  const middleOverflowRows =
+    maxMiddleOverflowIdx >= 0 ? Math.floor(maxMiddleOverflowIdx / 4) + 1 : 0;
   const southStartZ = 12.6 + middleOverflowRows * 2.5;
   let maxOccupiedZ = BASE_FLOOR_BOUNDS.maxZ;
 
@@ -384,26 +452,27 @@ export function computeAgentPlacements(agents: AgentSession[]): {
     desks.push(pod);
   }
 
-  groupedJuniors.forEach((agent, idx) => {
+  const juniorAssignments = assignStickySlots(groupedJuniors, defaultSeatMemory.junior);
+  for (const { item: agent, slotIndex } of juniorAssignments) {
     let pod: DeskSlot;
-    if (idx < preSpawnedJuniorPods.length) {
-      pod = preSpawnedJuniorPods[idx];
+    if (slotIndex < preSpawnedJuniorPods.length) {
+      pod = preSpawnedJuniorPods[slotIndex];
       pod.provider = agent.provider;
       pod.squadColor = agent.squadColor || PROVIDER_COLORS[agent.provider].primary;
     } else {
-      const ov = idx - JUNIOR_BASE_POD_SLOTS.length;
+      const ov = slotIndex - JUNIOR_BASE_POD_SLOTS.length;
       const col = ov % 8;
       const row = Math.floor(ov / 8);
       const x = -10.25 + col * 1.85;
       const z = southStartZ + row * 2.2;
       maxOccupiedZ = Math.max(maxOccupiedZ, z + 2.4);
       pod = {
-        id: `junior-pod-${idx}`,
+        id: `junior-pod-${slotIndex}`,
         provider: agent.provider,
         position: { x, y: 0, z },
         rotationY: 0,
         seatPosition: { x, y: 0, z: z + 0.78 },
-        decorIndex: idx,
+        decorIndex: slotIndex,
         variant: 'junior-pod',
         squadColor: agent.squadColor || PROVIDER_COLORS[agent.provider].primary,
       };
@@ -416,29 +485,33 @@ export function computeAgentPlacements(agents: AgentSession[]): {
       targetPosition: pod.seatPosition,
       targetRotationY: Math.PI,
     });
-  });
+  }
 
   if (middleOverflowRows > 0) {
     maxOccupiedZ = Math.max(maxOccupiedZ, southStartZ + 1.5);
   }
 
-  // 4. Meeting Room
-  const meetingSeats = buildMeetingSeats(Math.max(7, meetingAgents.length + 1));
-  meetingAgents.forEach((agent, idx) => {
-    const agentSeatsCount = Math.max(1, meetingSeats.length - 1);
-    const seat = meetingSeats[1 + (idx % agentSeatsCount)];
+  // 4. Meeting Room (sticky seats)
+  const sortedMeetingAgents = [...meetingAgents].sort(stableSortAgents);
+  const meetingSeats = buildMeetingSeats(Math.max(7, sortedMeetingAgents.length + 1));
+  const agentSeatsCount = Math.max(1, meetingSeats.length - 1);
+  const meetingAssignments = assignStickySlots(sortedMeetingAgents, defaultSeatMemory.meeting);
+  for (const { item: agent, slotIndex } of meetingAssignments) {
+    const seat = meetingSeats[1 + (slotIndex % agentSeatsCount)];
     placements.push({
       agent,
       meetingSeat: seat,
       targetPosition: seat.position,
       targetRotationY: seat.rotationY,
     });
-  });
+  }
 
-  // 5. Rest Lounge
-  restAgents.forEach((agent, idx) => {
-    const spot = REST_LOUNGE_SPOTS[idx % REST_LOUNGE_SPOTS.length];
-    const overflow = Math.floor(idx / REST_LOUNGE_SPOTS.length);
+  // 5. Rest Lounge (sticky spots)
+  const sortedRestAgents = [...restAgents].sort(stableSortAgents);
+  const restAssignments = assignStickySlots(sortedRestAgents, defaultSeatMemory.rest);
+  for (const { item: agent, slotIndex } of restAssignments) {
+    const spot = REST_LOUNGE_SPOTS[slotIndex % REST_LOUNGE_SPOTS.length];
+    const overflow = Math.floor(slotIndex / REST_LOUNGE_SPOTS.length);
     placements.push({
       agent,
       restSpot: spot,
@@ -449,12 +522,17 @@ export function computeAgentPlacements(agents: AgentSession[]): {
       },
       targetRotationY: spot.rotationY,
     });
-  });
+  }
 
-  // 6. Attention Corner
-  attentionAgents.forEach((agent, idx) => {
-    const spot = ATTENTION_CORNER_SPOTS[idx % ATTENTION_CORNER_SPOTS.length];
-    const overflow = Math.floor(idx / ATTENTION_CORNER_SPOTS.length);
+  // 6. Attention Corner (sticky spots)
+  const sortedAttentionAgents = [...attentionAgents].sort(stableSortAgents);
+  const attentionAssignments = assignStickySlots(
+    sortedAttentionAgents,
+    defaultSeatMemory.attention
+  );
+  for (const { item: agent, slotIndex } of attentionAssignments) {
+    const spot = ATTENTION_CORNER_SPOTS[slotIndex % ATTENTION_CORNER_SPOTS.length];
+    const overflow = Math.floor(slotIndex / ATTENTION_CORNER_SPOTS.length);
     placements.push({
       agent,
       targetPosition: {
@@ -464,7 +542,7 @@ export function computeAgentPlacements(agents: AgentSession[]): {
       },
       targetRotationY: spot.rotationY,
     });
-  });
+  }
 
   // Desk-to-desk visit only for explicit meeting/execution handoffs (delegation pulses keep pods tidy)
   for (const p of placements) {
